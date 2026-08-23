@@ -64,14 +64,18 @@ def _save_cache(prompt: str, model: str, data: dict):
 # sit further down each list, so every generation burned dead calls with
 # exponential backoff first. Re-verify with health_check() when quality drops.
 #
-# Article   → best long-form reasoning, 70B tier throughout
+# Article   → ordered by measured long-form throughput, not by ping latency
+#             (see the timeout block below for why that distinction matters)
 # Script    → fastest good-quality first
 # Synthesis → smallest viable; summaries do not need a large model
 MODEL_POOL: Final[dict[str, list[str]]] = {
     "article": [
-        "meta/llama-3.3-70b-instruct",                   # strongest long-form of the live set
-        "meta/llama-3.1-70b-instruct",                   # 3.8s, same tier
-        "mistralai/mistral-nemotron",                    # 1.4s, different family — real diversity
+        # Ordered by throughput on a REAL article call (2000 max_tokens, full
+        # prompt), not by the health-check ping that produced the "3.8s / 1.4s"
+        # numbers below -- a ping measures nothing about long-form generation.
+        "meta/llama-3.1-70b-instruct",                   # 30.6 tok/s, 36s — 70B tier, the balanced pick
+        "mistralai/mistral-nemotron",                    # 48.6 tok/s, 28s — fastest, different family
+        "meta/llama-3.3-70b-instruct",                   # 11.9 tok/s, 98s — strongest but 4x slower; last resort
     ],
     "script": [
         "deepseek-ai/deepseek-v4-flash-0731",            # 7.4s — dated pin; unpinned alias was EOL'd Aug 7
@@ -93,9 +97,28 @@ _MIN_DELAY_BETWEEN_CALLS = 1.6  # seconds
 _last_call_time = threading.Lock()
 _last_call_timestamp: float = 0.0
 
-# Hard ceiling on a single NIM request. Well above the ~8s worst case measured
-# across the live pool, low enough that a hung model fails over quickly.
-_REQUEST_TIMEOUT = 90.0  # seconds
+# Hard ceiling on a single NIM request, per task.
+#
+# The old flat 90s was calibrated on health_check() pings -- a few tokens off a
+# short prompt -- and then applied to a 2000-token article. Measured Aug 2026 on
+# a real article call: llama-3.3-70b takes 97.6s, i.e. it could NEVER finish
+# inside the limit, and llama-3.1-70b at 35.9s only cleared it while the service
+# was quiet. On 19, 20 and 21 Aug every scheduled run failed with three
+# consecutive 90.2s client timeouts on the article task while the script task,
+# asking for 800 tokens, succeeded in 20s on the same connection every time.
+# That split is the whole diagnosis: the ceiling was below the work, not the
+# service being down.
+#
+# Sized per task from measured tokens/sec with ~3x headroom for a congested
+# free tier. Worst case is 3 article models x 240s x 2 topics = 24 min, inside
+# the workflow's 45-minute job timeout.
+_TASK_TIMEOUT: Final[dict[str, float]] = {
+    "article": 240.0,
+    "script": 120.0,
+    "synthesis": 60.0,
+    "fallback": 120.0,
+}
+_REQUEST_TIMEOUT = 90.0  # default for callers that do not name a task
 
 # Max tokens per task
 _TASK_MAX_TOKENS: Final[dict[str, int]] = {
@@ -107,7 +130,8 @@ _TASK_MAX_TOKENS: Final[dict[str, int]] = {
 
 # ── OpenAI-compatible NIM client ───────────────────────────
 
-def _call_nim(prompt: str, model: str, max_tokens: int, temperature: float = 0.7) -> str:
+def _call_nim(prompt: str, model: str, max_tokens: int, temperature: float = 0.7,
+              timeout: float = _REQUEST_TIMEOUT) -> str:
     """Call NVIDIA NIM via OpenAI-compatible endpoint. Returns text or raises.
 
     Built-in rate limiting: enforces ~1.6s between calls to stay under the
@@ -136,7 +160,7 @@ def _call_nim(prompt: str, model: str, max_tokens: int, temperature: float = 0.7
     client = openai.OpenAI(
         base_url=config.NIM_BASE_URL,
         api_key=config.NVIDIA_NIM_API_KEY,
-        timeout=_REQUEST_TIMEOUT,
+        timeout=timeout,
         max_retries=0,
     )
 
@@ -202,6 +226,7 @@ def generate_text(prompt: str, task: str = "article", *, temperature: float = 0.
     """
     models = MODEL_POOL.get(task, MODEL_POOL["fallback"])
     max_tokens = _TASK_MAX_TOKENS.get(task, 2000)
+    timeout = _TASK_TIMEOUT.get(task, _REQUEST_TIMEOUT)
 
     for model in models:
         # Check cache first
@@ -211,15 +236,19 @@ def generate_text(prompt: str, task: str = "article", *, temperature: float = 0.
             return cached["text"]
 
         # Try live call
+        started = time.time()
         try:
-            logger.info(f"NIM call: {model} (task={task})")
-            text = _call_nim(prompt, model, max_tokens, temperature)
+            logger.info(f"NIM call: {model} (task={task}, timeout={timeout:.0f}s)")
+            text = _call_nim(prompt, model, max_tokens, temperature, timeout=timeout)
             if text and text.strip():
                 _save_cache(prompt, model, {"text": text, "model": model})
                 logger.info(f"NIM success: {model} (task={task}, {len(text)} chars)")
                 return text
         except Exception as exc:
-            logger.warning(f"NIM failed on {model} (task={task}): {exc}")
+            logger.warning(
+                f"NIM failed on {model} (task={task}) after {time.time() - started:.1f}s "
+                f"of a {timeout:.0f}s budget: {exc}"
+            )
             continue
 
     # All models failed
@@ -242,7 +271,15 @@ def generate_script(prompt: str) -> str:
 # ── Health check ─────────────────────────────────────────
 
 def health_check() -> dict:
-    """Test all models in the pool and return detailed status."""
+    """Test all models in the pool and return detailed status.
+
+    IMPORTANT: this asks for 10 tokens, so it proves a model is *reachable*, not
+    that it can finish real work inside its timeout. On 18-21 Aug 2026 it
+    returned OK for all 9 models while every article call timed out at 90s --
+    the models were live, the ceiling was just below the workload. When a task
+    fails but health_check passes, compare _TASK_TIMEOUT against the tok/s in
+    the MODEL_POOL comments; do not conclude the service is down.
+    """
     import config
     results = {"api_key_set": bool(config.NVIDIA_NIM_API_KEY), "base_url": config.NIM_BASE_URL}
     model_results = {}
@@ -250,8 +287,11 @@ def health_check() -> dict:
     for task, models in MODEL_POOL.items():
         for model in models:
             try:
+                started = time.time()
                 _call_nim("Say 'hello' and nothing else.", model, max_tokens=10)
-                model_results[f"{task}:{model}"] = "✅ OK"
+                # Report latency so the ping is at least a congestion hint. It
+                # still says nothing about sustained generation throughput.
+                model_results[f"{task}:{model}"] = f"✅ OK ({time.time() - started:.1f}s ping)"
                 logger.info(f"NIM health check PASS: {model} (task={task})")
             except Exception as exc:
                 model_results[f"{task}:{model}"] = f"❌ {type(exc).__name__}: {exc}"

@@ -201,10 +201,17 @@ Content ready below 👇"""
         # this check the pipeline reaches "completed successfully" having
         # written zero files — the exact failure a dead model pool produces.
         if generated_count == 0:
+            # Point at the log, not at health_check(): health_check pings for 10
+            # tokens and passed all 9 models throughout the 19-21 Aug outage,
+            # while every article call was timing out. The per-model "failed
+            # after Xs of a Ys budget" lines are what actually identify the
+            # cause -- a timeout means the ceiling is too low, a 4xx/5xx means
+            # the model is genuinely unwell.
             raise RuntimeError(
                 f"Pipeline generated no content: {picked_count} topic(s) selected, "
-                f"0 produced both an article and a script. Check model availability "
-                f"with nim_client.health_check()."
+                f"0 produced both an article and a script. Read the 'NIM failed on "
+                f"<model>' lines above: they report elapsed time against the task's "
+                f"timeout budget."
             )
 
         # ── Step 8: Cleanup ──
