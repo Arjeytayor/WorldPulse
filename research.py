@@ -81,24 +81,53 @@ def fetch_topic_brief(topic: str, *, prefer_last30days: bool = False) -> dict:
         except ImportError:
             logger.warning("news_client.py missing — falling back to last30days")
         except Exception:
-            logger.warning("news_client failed — trying last30days fallback")
+            # exc_info matters here: without it this line says only that
+            # something failed, which is how a cp1252 decode crash in the
+            # fallback below went unnoticed. The logger redacts credentials
+            # before anything reaches a handler, so a traceback is safe to emit.
+            logger.warning(
+                "news_client failed — trying last30days fallback", exc_info=True
+            )
 
     # 3. last30days CLI (rarely available outside Claude Code)
     try:
         if shutil.which("claude"):
+            # encoding/errors are load-bearing. Without them subprocess
+            # decodes with the Windows locale (cp1252) while the CLI emits
+            # UTF-8, and the UnicodeDecodeError is raised inside subprocess's
+            # reader *thread* -- so the try around this block never sees it,
+            # stdout comes back empty, and the failure surfaces only as a
+            # discarded debug line. This path has therefore never once
+            # succeeded on Windows.
             result = subprocess.run(
                 ["claude", f"/last30days {topic} --emit=json"],
-                capture_output=True, text=True, timeout=120, shell=True
+                capture_output=True, text=True, timeout=120, shell=True,
+                encoding="utf-8", errors="replace",
             )
             data = json.loads(result.stdout)
+
+            # Because the decode fix revives a path that has never run, do not
+            # trust its shape. Callers rely on these keys existing; a payload
+            # missing them would fail later and further from the cause.
+            required = ("synthesis", "engagement_score", "reddit")
+            if not isinstance(data, dict) or any(k not in data for k in required):
+                logger.warning(
+                    f"last30days returned an unusable payload for '{topic}' "
+                    f"(keys={sorted(data)[:8] if isinstance(data, dict) else type(data).__name__}) "
+                    f"— ignoring"
+                )
+                raise ValueError("last30days payload missing required keys")
+
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             data.setdefault("_topic", topic)
             return data
-    except (json.JSONDecodeError, subprocess.TimeoutExpired):
+    except (json.JSONDecodeError, subprocess.TimeoutExpired, ValueError):
         pass
-    except Exception:
-        logger.debug("last30days CLI attempt failed silently")
+    except Exception as exc:
+        # Info, not debug: the logger runs at INFO, so a debug line here is
+        # discarded — the same blind spot that hid the rdt-cli bug for months.
+        logger.info(f"last30days CLI unavailable ({type(exc).__name__}: {exc}) — falling through")
 
     # 4. Hard fallback — nothing worked
     logger.error(f"All research methods failed for '{topic}' — returning placeholder")
