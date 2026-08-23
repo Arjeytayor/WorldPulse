@@ -5,6 +5,107 @@ from datetime import date
 from logger import logger
 
 
+# ── Source grounding ──────────────────────────────────────
+#
+# Measured Aug 2026 across 47 cached briefs: the synthesis handed to the
+# article model had a median length of 47 words and a maximum of 95 -- it was
+# _local_synth() concatenating a handful of headlines. The model was therefore
+# asked to produce a 400-600 word financial analysis, with figures, quotes and
+# analyst views, from two headlines. Every specific in the output was invented.
+#
+# This attaches the actual text of the articles behind those headlines. It runs
+# only for the topics already picked for generation (2 per run), not for all 15
+# discovered ones, so the cost is a handful of fetches rather than dozens.
+
+# Enough text for the model to quote figures and attribute claims; short enough
+# that three sources plus the prompt stay well inside the article context.
+_EXCERPT_CHARS = 2500
+
+# Below this a "successful" fetch is really a bot wall or an empty shell --
+# CoinDesk's Vercel checkpoint returns 345 chars of nothing. Treating that as
+# source text would be worse than having none, so it is dropped and logged.
+_MIN_USEFUL_CHARS = 600
+
+NL = chr(10)   # heredoc-safe newline for the excerpt blocks below
+
+
+def _clean_excerpt(raw: str) -> str:
+    """Strip the Jina Reader header block and collapse whitespace."""
+    text = raw or ""
+    marker = "Markdown Content:"
+    if marker in text:
+        text = text.split(marker, 1)[1]
+    return " ".join(text.split())
+
+
+def _attach_source_excerpts(research: dict, limit: int = 3) -> None:
+    """Append real article text to ``research['synthesis']``. Never raises.
+
+    Grounding is best-effort by design: a topic no publisher covered, or one
+    whose sources are all behind bot walls, must still produce a run. It just
+    produces the thin, headline-only article it always did -- and now says so
+    in the log instead of degrading silently.
+    """
+    topic = research.get("_query") or research.get("_topic", "")
+    display = research.get("_headline", topic)
+    try:
+        from news_client import fetch_publisher_articles
+        from agent_reach import fetch_web_page
+
+        candidates = fetch_publisher_articles(topic, limit=limit)
+        if not candidates:
+            logger.warning(
+                f"No publisher source matched '{display}' — article will be "
+                f"generated from headlines alone"
+            )
+            research["_source_count"] = 0
+            return
+
+        blocks, used = [], []
+        for item in candidates:
+            excerpt = _clean_excerpt(fetch_web_page(item["link"]))
+            if len(excerpt) < _MIN_USEFUL_CHARS:
+                logger.warning(
+                    f"Source too thin ({len(excerpt)} chars) — {item['source_label']}: "
+                    f"{item['link']} — likely a bot wall; dropping"
+                )
+                continue
+            blocks.append(
+                f"[{item['source_label']}] {item['title']}" + NL + excerpt[:_EXCERPT_CHARS]
+            )
+            used.append(item)
+
+        research["_source_count"] = len(blocks)
+        research["_sources"] = [
+            {"title": i["title"], "link": i["link"], "source": i["source_label"]}
+            for i in used
+        ]
+
+        if not blocks:
+            logger.warning(
+                f"All {len(candidates)} source fetches for '{display}' were unusable "
+                f"— article will be generated from headlines alone"
+            )
+            return
+
+        header = (
+            "Source articles (use these for facts, figures and attribution; "
+            "do not invent specifics beyond them):"
+        )
+        research["synthesis"] = (
+            research.get("synthesis", "")
+            + NL + NL + header
+            + NL + NL + (NL + NL).join(blocks)
+        )
+        logger.info(
+            f"Grounded '{display}' in {len(blocks)} source article(s), "
+            f"{sum(len(b) for b in blocks)} chars"
+        )
+    except Exception:
+        logger.error(f"Source grounding failed for '{display}'", exc_info=True)
+        research.setdefault("_source_count", 0)
+
+
 def run_pipeline() -> int:
     """Full daily pipeline — fetch, score, deep-dive, generate, deliver.
 
@@ -39,6 +140,10 @@ def run_pipeline() -> int:
 
         picked_count = len(best_topics)
         logger.info(f"Selected {picked_count} topics for content generation")
+
+        # ── Step 3a: Ground picked topics in real source text ──
+        for research in best_topics:
+            _attach_source_excerpts(research)
 
         # ── Step 3: Deep dive (Stage 2) for picked topics only ──
         for research in best_topics:

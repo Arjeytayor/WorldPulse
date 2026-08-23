@@ -12,7 +12,9 @@ Produces the same dict format the rest of the pipeline expects.
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import time
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -29,24 +31,180 @@ from config import L30_CACHE_DIR, PERPLEXITY_API_KEY
 GN_RSS_URL: Final[str] = "https://news.google.com/rss/search?q={query}&hl=en-GB&gl=GB&ceid=GB:en"
 PERPLEXITY_API: Final[str] = "https://api.perplexity.ai/chat/completions"
 
-# Global financial news RSS feeds (no auth, used as Tier-2/3 fallbacks)
+# Direct publisher RSS feeds.
+#
+# These matter for one reason Google News cannot cover: their <link> is a real
+# publisher URL, so the article body behind it can actually be fetched. Google
+# News links are opaque /rss/articles/CBMi... redirects that land on
+# consent.google.com, and fetching one returns ~20KB of Google CSS rather than
+# any article text -- verified Aug 2026. So every URL the pipeline can read is
+# in this dict.
+#
+# Dropped Aug 2026 after probing all six: reuters_top 301s to a 404 (the
+# reutersagency.com feed is gone) and fxstreet returns 200 with 886KB of HTML
+# and zero <item> elements (the feed endpoint now serves the site).
+# Pool size is the binding constraint on grounding: matching is only as good as
+# the chance some publisher covered the same story. Four feeds gave 97 headlines
+# and matched roughly a third of picked topics. Every feed below was probed for
+# a 200, parseable <item>s, and a real publisher <link> (Aug 2026).
+#
+# The Nigerian and pan-African outlets are here for a specific reason: no
+# Western publisher covers the naira, so "Nigerian naira devaluation dollar
+# scarcity" matched nothing at all -- and the Africa angle is the whole point of
+# this pipeline. Rejected in the same probe: nairametrics and cnbcafrica (feeds
+# do not parse), punchng (read timeout), aljazeera (its /all feed is mostly
+# non-finance and just adds noise).
 GLOBAL_RSS_FEEDS: Final[dict[str, str]] = {
-    "reuters_top": "https://www.reutersagency.com/feed/?best-topics=business",
+    # Markets and business
     "ft_markets": "https://www.ft.com/?format=rss",
     "cnbc_top": "https://www.cnbc.com/id/100003114/device/rss/rss.html",
+    "yahoo_finance": "https://finance.yahoo.com/news/rssindex",
+    "marketwatch": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
+    "bbc_business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "guardian_biz": "https://www.theguardian.com/uk/business/rss",
+    "investing_com": "https://www.investing.com/rss/news.rss",
+    # Crypto
     "coindesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "cointelegraph": "https://cointelegraph.com/rss",
-    "fxstreet": "https://www.fxstreet.com/news/feed",
+    # Africa / Nigeria
+    "premiumtimes": "https://www.premiumtimesng.com/feed",
+    "businessday_ng": "https://businessday.ng/feed/",
+    "theafricareport": "https://www.theafricareport.com/feed/",
 }
 
-# NewsNow / Google News search endpoints by region
-REGIONAL_NEWS_URLS: Final[dict[str, str]] = {
-    "us": "https://news.google.com/rss/search?q={query}+site:bloomberg.com+OR+site:reuters.com+OR+site:wsj.com&hl=en-US&gl=US&ceid=US:en",
-    "uk": "https://news.google.com/rss/search?q={query}+site:ft.com+OR+site:reuters.com+OR+site:bbc.com&hl=en-GB&gl=GB&ceid=GB:en",
-    "asia": "https://news.google.com/rss/search?q={query}+site:scmp.com+OR+site:nikkei.com+OR+site:reuters.com&hl=en-SG&gl=SG&ceid=SG:en",
-    "emerging": "https://news.google.com/rss/search?q={query}+emerging+markets&hl=en-GB&gl=GB&ceid=GB:en",
-    "crypto": "https://news.google.com/rss/search?q={query}+crypto+OR+bitcoin+OR+ethereum&hl=en-GB&gl=GB&ceid=GB:en",
-}
+# Words that carry no topical signal when matching a headline to a topic.
+_STOPWORDS: Final[frozenset[str]] = frozenset("""
+a an and are as at be by for from has have in is it its of on or that the to
+with what why how new says said will after over amid ahead more most than
+this these those but not can could would should may might up down
+""".split())
+
+_FEED_TTL = 900  # seconds; the picked topics are processed within a minute or two
+_feed_cache: dict[str, tuple[float, list[dict]]] = {}
+
+
+def _significant(text: str) -> set[str]:
+    """Lowercase content words of *text*, stopwords and short tokens removed."""
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    return {w for w in words if len(w) > 2 and w not in _STOPWORDS}
+
+
+def _publisher_feed_items(name: str, url: str) -> list[dict]:
+    """Fetch one publisher feed, cached for _FEED_TTL. Never raises."""
+    now = time.time()
+    hit = _feed_cache.get(name)
+    if hit and now - hit[0] < _FEED_TTL:
+        return hit[1]
+
+    items: list[dict] = []
+    try:
+        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        root = ElementTree.fromstring(r.content)
+        for item in root.findall(".//item")[:30]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            if title and link.startswith("http"):
+                items.append({
+                    "title": title,
+                    "link": link,
+                    "pubDate": (item.findtext("pubDate") or "").strip(),
+                    "source_label": name,
+                })
+    except Exception:
+        # A publisher feed going dark must not break research; the caller
+        # simply gets fewer candidates. Warn rather than debug -- a feed that
+        # dies silently is how reuters_top stayed in this list while 404ing.
+        logger.warning(f"Publisher feed '{name}' unavailable — skipping")
+
+    _feed_cache[name] = (now, items)
+    return items
+
+
+# Relevance is judged by embedding similarity, not word overlap.
+#
+# Word matching was tried first and has a precision ceiling that shows up as
+# soon as the pool grows. At 237 headlines, "Nigerian naira devaluation dollar
+# scarcity" matched "the multi-million DOLLAR Norwegian scam", and a Bessent
+# Treasury topic matched "Mortgage and refinance interest rates today" on
+# nothing but BOND and MARKET. Rarity weighting helped the ranking but could not
+# separate the two populations: a false match scored 7.5 while a true one scored
+# 6.4. No threshold exists on that axis.
+#
+# all-MiniLM-L6-v2 is already a dependency (vector_store uses it for dedup) and
+# is already loaded by the time this runs, so the marginal cost is encoding a
+# few hundred short strings. Measured on this pool (Aug 2026):
+#
+#   true  matches: 0.473 - 0.663   (Bessent/Treasury, BitMart, Bitcoin ETF)
+#   false matches: 0.299 - 0.428   (mortgage rates, Norwegian scam, Japan licence)
+#
+# 0.45 sits in the empty valley between them. Precision wins ties: grounding an
+# article in a story about something else is worse than grounding it in nothing.
+_RELEVANCE_THRESHOLD = 0.45
+
+_embed_cache: dict[int, tuple[list[dict], object]] = {}
+
+
+def _embedded_pool() -> tuple[list[dict], object]:
+    """Pool of publisher items plus their headline embeddings, cached per run."""
+    import numpy as np
+    from vector_store import embed
+
+    pool: list[dict] = []
+    for name, url in GLOBAL_RSS_FEEDS.items():
+        pool.extend(_publisher_feed_items(name, url))
+    if not pool:
+        return [], None
+
+    key = hash(tuple(item["link"] for item in pool))
+    hit = _embed_cache.get(key)
+    if hit is not None:
+        return hit
+
+    vectors = embed([item["title"] for item in pool])
+    _embed_cache.clear()          # only ever one pool per run
+    _embed_cache[key] = (pool, vectors)
+    return pool, vectors
+
+
+def fetch_publisher_articles(topic: str, limit: int = 3) -> list[dict]:
+    """Return up to *limit* publisher stories genuinely about *topic*.
+
+    Returning nothing is a correct and common answer -- most topics are covered
+    by no feed in the pool, and a false match poisons the article it grounds.
+    """
+    topic = (topic or "").strip()
+    if not topic:
+        return []
+    try:
+        from vector_store import embed
+
+        pool, vectors = _embedded_pool()
+        if not pool:
+            return []
+
+        # MiniLM L2-normalises, so the dot product is already cosine similarity.
+        query = embed([topic])[0]
+        scores = vectors @ query
+
+        ranked = sorted(range(len(pool)), key=lambda i: -float(scores[i]))
+        seen: set[str] = set()
+        out: list[dict] = []
+        for i in ranked:
+            score = float(scores[i])
+            if score < _RELEVANCE_THRESHOLD:
+                break                      # ranked, so everything after is worse
+            item = pool[i]
+            if item["link"] in seen:
+                continue
+            seen.add(item["link"])
+            out.append(dict(item, match_score=round(score, 3)))
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        logger.error(f"Publisher matching failed for '{topic}'", exc_info=True)
+        return []
 
 
 def _age_bucket(pub_date: str) -> float | None:
