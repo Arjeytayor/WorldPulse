@@ -121,10 +121,17 @@ def run_pipeline() -> int:
     from humanizer import humanize
     from agent_reach import deep_dive
     from config import DEEP_DIVE_THRESHOLD
+    from nim_client import verify_pool, pool_warning_line
     import config
 
     try:
         logger.info("=== WorldPulse pipeline started ===")
+
+        # ── Step 0: Is the model pool still alive? ──
+        # Cheap (one catalogue call) and it runs first so the warning is
+        # attached to a run that may still succeed. A pool at depth 1 works
+        # right up until the day it doesn't; that is the state to surface.
+        pool_line = pool_warning_line(verify_pool())
 
         # ── Step 1: Fetch broad discovery (Stage 1 only) ──
         logger.info("Fetching research briefs...")
@@ -240,7 +247,7 @@ def run_pipeline() -> int:
 
             briefing = f"""📡 <b>WorldPulse Daily Brief — {date.today().strftime('%B %d, %Y')}</b>
 
-Topics researched today: {total_topics}
+{pool_line + chr(10) + chr(10) if pool_line else ""}Topics researched today: {total_topics}
 Topics filtered as duplicate: {total_topics - picked_count}
 Topics selected for content: {picked_count}
 

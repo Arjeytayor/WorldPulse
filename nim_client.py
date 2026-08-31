@@ -69,27 +69,52 @@ def _save_cache(prompt: str, model: str, data: dict):
 # Script    → fastest good-quality first
 # Synthesis → smallest viable; summaries do not need a large model
 MODEL_POOL: Final[dict[str, list[str]]] = {
+    # Re-measured 2026-08-31 with reasoning disabled (see _MODEL_EXTRA_BODY),
+    # 3 runs per model on the REAL prompts. Ordered by measured reliability
+    # first and wall time second.
+    #
+    # The 2026-08-29 ordering that produced this pool was wrong, and the reason
+    # is worth keeping: it ranked on speed and word count without ever READING
+    # an output. nemotron-3-super was logged as "1185 words, verbose" and
+    # lightning as "503 words, best script output" -- those were not verbose
+    # answers, they were the models' reasoning traces, and on 30 Aug that pool
+    # published 13.7kB of a model planning an article instead of an article.
+    # Word count was the tell and it was sitting in the data, unread.
+    #
+    # Every model previously in this pool was Meta, and NVIDIA retired all three
+    # at one timestamp (EOL 2026-08-26T09:00Z). Each pool now spans at least two
+    # vendors so a single vendor decision cannot empty it again.
     "article": [
-        # Ordered by throughput on a REAL article call (2000 max_tokens, full
-        # prompt), not by the health-check ping that produced the "3.8s / 1.4s"
-        # numbers below -- a ping measures nothing about long-form generation.
-        "meta/llama-3.1-70b-instruct",                   # 30.6 tok/s, 36s — 70B tier, the balanced pick
-        "mistralai/mistral-nemotron",                    # 48.6 tok/s, 28s — fastest, different family
-        "meta/llama-3.3-70b-instruct",                   # 11.9 tok/s, 98s — strongest but 4x slower; last resort
+        "openai/gpt-oss-120b",                           # 7.7-13.6s, 506-592 words, 0/3 leaked, 3/3 in spec
+        "nvidia/nemotron-3-super-120b-a12b",             # 12-36s, 458-527 words, 0/3 leaked (503s occasionally)
+        "nvidia/nemotron-3.5-lightning-30b-a3b",         # third pick, depth only — tuned for the script prompt
     ],
     "script": [
-        "deepseek-ai/deepseek-v4-flash-0731",            # 7.4s — dated pin; unpinned alias was EOL'd Aug 7
-        "meta/llama-3.3-70b-instruct",                   # proven for creative/narrative
-        "mistralai/mistral-nemotron",                    # 1.4s
+        "nvidia/nemotron-3.5-lightning-30b-a3b",         # 1.7-4.3s, 132-152 words, 0/3 leaked (3/3 leaked untoggled)
+        "openai/gpt-oss-120b",                           # second vendor; 8.5s at 2500 tokens
     ],
     "synthesis": [
-        "meta/llama-3.1-8b-instruct",                    # 0.4s — replaces llama-3.2-3b (94s timeout)
-        "mistralai/mistral-nemotron",                    # 1.4s
+        "nvidia/nemotron-3.5-lightning-30b-a3b",         # 49 tok/s
+        "openai/gpt-oss-120b",                           # 130 tok/s on short output
     ],
     "fallback": [
-        "meta/llama-3.1-8b-instruct",                    # 0.4s, still live
+        # Was meta/llama-3.1-8b-instruct, which went EOL with the rest and left
+        # this pool at zero live models -- any caller not naming a task could
+        # not succeed at all.
+        "openai/gpt-oss-120b",
     ],
 }
+
+# Removed 2026-08-29, all verified unusable rather than merely slow:
+#   meta/llama-3.1-70b-instruct     410 Gone, EOL 2026-08-26T09:00Z
+#   meta/llama-3.3-70b-instruct     410 Gone, EOL 2026-08-26T09:00Z
+#   meta/llama-3.1-8b-instruct      410 Gone, EOL 2026-08-26T09:00Z
+#   mistralai/mistral-nemotron      listed in /v1/models but 500s on every call
+#                                   (5 consecutive: 1 in CI, 4 while probing).
+#                                   Being in the catalogue is not being served.
+#   deepseek-ai/deepseek-v4-flash   reasoning model, 282s for a script -- more
+#                                   than double the budget; the two CI timeouts
+#                                   at 120.1s and 121.7s were this.
 
 # ── Rate-limiting (NVIDIA free tier = 40 RPM) ──
 # Ensure at least 1.6 seconds between NIM calls to stay under 40 req/min.
@@ -121,12 +146,60 @@ _TASK_TIMEOUT: Final[dict[str, float]] = {
 _REQUEST_TIMEOUT = 90.0  # default for callers that do not name a task
 
 # Max tokens per task
+# Reasoning models spend part of the completion budget thinking before they
+# write, and that share is NOT free -- gpt-oss-120b given 800 tokens for a
+# script returned 35 words, or hung for 300s; given 2500 it returned a correct
+# script in 8.5s. The ceiling was sized for non-reasoning models, so it starved
+# the output rather than the reasoning. Same class of mistake as the 90s article
+# timeout: a budget calibrated on the wrong workload.
+#
+# These are ceilings, not targets. Article length is set by the prompt.
 _TASK_MAX_TOKENS: Final[dict[str, int]] = {
-    "article": 2000,
-    "script": 800,
-    "synthesis": 500,
-    "fallback": 2000,
+    "article": 3000,
+    "script": 2500,
+    "synthesis": 1500,
+    "fallback": 3000,
 }
+
+# Per-model request extras. Reasoning models default to thinking out loud, and
+# when max_tokens cuts them off mid-thought the trace itself is returned as the
+# answer (see the gate in _call_nim). Switching reasoning off at the source is
+# the fix; the gate is the net for when it fails.
+#
+# Measured 2026-08-31, 3 runs each on the real prompts:
+#
+#   nemotron-3.5-lightning  script, no toggle   3/3 LEAKED, ~1540 words each
+#                           script, thinking:false  0/3 leaked, 132-152 words, 1.7-4.3s
+#   nemotron-3-super        article, no toggle  leaked in production 30 Aug
+#                           article, thinking:false 0/3 leaked, 458-527 words, 12-36s
+#   gpt-oss-120b            article, no toggle  timed out ~242s on 3/3 prod calls
+#                           article, thinking:false 0/3 leaked, 506-592 words, 7.7-13.6s
+#
+# That last row is the one to remember: gpt-oss was not a slow model, it was an
+# unbounded one. Same model, same prompt, same budget -- 242s and nothing usable,
+# versus 10s and a clean article. Reasoning was eating the entire timeout.
+#
+# thinking:false is the only switch that worked everywhere. `detailed thinking
+# off` (the documented Nemotron system prompt) was ignored by both nemotrons.
+# `reasoning_effort` is fine on gpt-oss but 503'd 3/3 on nemotron-3-super and made
+# lightning LEAK, so it is not used. Anything absent from this map is called
+# unmodified, which keeps an unsupported parameter from turning a working model
+# into a 400 -- add a model here only after measuring it.
+_MODEL_EXTRA_BODY: Final[dict[str, dict]] = {
+    "openai/gpt-oss-120b": {"chat_template_kwargs": {"thinking": False}},
+    "nvidia/nemotron-3-super-120b-a12b": {"chat_template_kwargs": {"thinking": False}},
+    "nvidia/nemotron-3.5-lightning-30b-a3b": {"chat_template_kwargs": {"thinking": False}},
+}
+
+
+class _UnusableOutput(RuntimeError):
+    """The model answered, but what it returned is not publishable.
+
+    Distinct from a transport failure on purpose: the call succeeded, so
+    retrying the SAME model with the same settings will likely reproduce it.
+    generate_text() should move to the next model instead of burning backoff.
+    """
+
 
 # ── OpenAI-compatible NIM client ───────────────────────────
 
@@ -171,6 +244,7 @@ def _call_nim(prompt: str, model: str, max_tokens: int, temperature: float = 0.7
 
     for attempt in range(max_retries):
         try:
+            extra_body = _MODEL_EXTRA_BODY.get(model)
             response = client.chat.completions.create(
                 model=model,
                 messages=[
@@ -178,14 +252,49 @@ def _call_nim(prompt: str, model: str, max_tokens: int, temperature: float = 0.7
                 ],
                 max_tokens=max_tokens,
                 temperature=temperature,
+                **({"extra_body": extra_body} if extra_body else {}),
             )
 
             if not response.choices:
                 raise RuntimeError(f"NIM returned empty choices for model {model}")
 
-            content = response.choices[0].message.content
+            message = response.choices[0].message
+            content = message.content
             if not content or not content.strip():
                 raise RuntimeError(f"NIM returned empty content for model {model}")
+
+            # ── Reject a reasoning trace posing as an answer ──
+            # On 2026-08-30 this function returned 13,730 chars of a model
+            # planning an article -- "We need to write a Substack article..." --
+            # truncated mid-sentence before it wrote one. It went to Telegram and
+            # the run exited 0, because the only test here was "is the string
+            # non-empty".
+            #
+            # The mechanism: these models stream reasoning, then the answer. When
+            # max_tokens cuts them off mid-reasoning, no closing delimiter is
+            # ever emitted, so the NIM parser cannot split trace from answer and
+            # puts the WHOLE trace in .content. finish_reason is 'length' exactly
+            # when that happens, which makes it a reliable detector.
+            #
+            # Rejecting truncation costs nothing real: every task here is bounded
+            # (a 400-600 word article is ~800 tokens against a 3000 budget), so
+            # hitting the ceiling always means runaway, never a long good answer.
+            finish = response.choices[0].finish_reason
+            if finish == "length":
+                raise _UnusableOutput(
+                    f"{model} hit the {max_tokens}-token ceiling (finish_reason=length); "
+                    f"output is a truncated reasoning trace, not an answer"
+                )
+
+            # Belt and braces: some builds populate both fields with the same
+            # string rather than setting finish_reason. Same failure, so treat
+            # content that merely repeats the trace as unusable too.
+            reasoning = getattr(message, "reasoning_content", None) or ""
+            if reasoning and reasoning.strip() == content.strip():
+                raise _UnusableOutput(
+                    f"{model} returned its reasoning trace as the answer "
+                    f"(content is identical to reasoning_content)"
+                )
 
             return content.strip()
 
@@ -204,6 +313,11 @@ def _call_nim(prompt: str, model: str, max_tokens: int, temperature: float = 0.7
                 retry_wait *= 2  # exponential backoff
                 continue
             break
+        except _UnusableOutput as e:
+            # Not a transport error — the call worked and the answer is bad.
+            # Log it as its own thing so this never again reads as success.
+            logger.error(f"NIM unusable output from {model}: {e}")
+            raise
         except Exception as e:
             logger.error(f"NIM Unexpected error for {model}: {type(e).__name__}: {e}")
             raise
@@ -299,3 +413,94 @@ def health_check() -> dict:
 
     results["models"] = model_results
     return results
+
+
+# ── Pool liveness ─────────────────────────────────────────
+
+def live_model_ids(timeout: float = 20.0) -> set[str]:
+    """Model ids the API currently serves. Empty set if the catalogue is unreachable."""
+    import config
+    import openai
+
+    if not config.NVIDIA_NIM_API_KEY:
+        return set()
+    client = openai.OpenAI(
+        base_url=config.NIM_BASE_URL,
+        api_key=config.NVIDIA_NIM_API_KEY,
+        timeout=timeout,
+        max_retries=1,
+    )
+    return {m.id for m in client.models.list().data}
+
+
+def verify_pool() -> dict:
+    """Compare MODEL_POOL against the live catalogue and report per-task depth.
+
+    NVIDIA retires free-tier models on a rolling schedule. Three of the five
+    models in this pool went 410 Gone at the same instant (EOL 2026-08-26T09:00Z)
+    and the pipeline did not report it for three days -- the 28 Aug run passed
+    with the article pool down to a single live model and said nothing, because
+    "success" is one bit and it does not carry depth.
+
+    So the number this returns is DEPTH, not a list of names. A task at depth 1
+    has no fallback: the next transient 500 ends the run. That is the state
+    worth warning about, and it is invisible from the outcome of a run.
+
+    Never raises. A catalogue lookup that fails must not stop a run that would
+    otherwise generate fine -- returning checked=False says "unknown", which is
+    honestly different from "all present".
+    """
+    report: dict = {"checked": False, "missing": [], "depth": {}}
+    try:
+        live = live_model_ids()
+    except Exception as exc:
+        logger.warning(f"Could not fetch NIM model catalogue ({type(exc).__name__}: {exc}) — pool liveness unknown")
+        return report
+    if not live:
+        logger.warning("NIM model catalogue came back empty — pool liveness unknown")
+        return report
+
+    report["checked"] = True
+    missing: list[str] = []
+    for task, models in MODEL_POOL.items():
+        alive = [m for m in models if m in live]
+        report["depth"][task] = (len(alive), len(models))
+        for m in models:
+            if m not in live and m not in missing:
+                missing.append(m)
+    report["missing"] = missing
+
+    for m in missing:
+        logger.warning(f"Pooled model no longer served by NIM: {m}")
+    for task, (alive, total) in report["depth"].items():
+        if alive == 0:
+            logger.error(f"NIM pool '{task}' has NO live models ({alive}/{total}) — this task cannot succeed")
+        elif alive == 1 and total > 1:
+            # total == 1 means the pool was declared with one model on purpose
+            # (fallback), so depth 1 there is healthy, not a warning.
+            logger.warning(f"NIM pool '{task}' is down to its last model ({alive}/{total}) — no fallback left")
+    return report
+
+
+def pool_warning_line(report: dict) -> str:
+    """One-line pool health summary for the Telegram card, or '' when healthy.
+
+    This goes in the briefing card rather than the log on purpose. Logging it
+    would repeat this project's signature failure -- warning in a place nobody
+    reads. The card is the one surface that gets opened every morning.
+    """
+    if not report.get("checked"):
+        return "⚠️ Model pool liveness: could not be checked this run"
+    risky = [
+        f"{t} {a}/{n}"
+        for t, (a, n) in report.get("depth", {}).items()
+        if a == 0 or (a == 1 and n > 1)
+    ]
+    if not risky and not report.get("missing"):
+        return ""
+    parts = []
+    if report.get("missing"):
+        parts.append(f"{len(report['missing'])} pooled model(s) retired")
+    if risky:
+        parts.append("no fallback left for " + ", ".join(risky))
+    return "⚠️ " + "; ".join(parts)
