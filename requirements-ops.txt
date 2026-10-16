@@ -1,0 +1,12 @@
+# Dependencies for the ops dashboard (ops_dashboard.py) only.
+#
+# Kept out of requirements.txt because the daily pipeline never imports a web
+# server, and out of requirements-dev.txt because CI does not run the dashboard
+# and that file exists to stay fast. Install only where you want the UI:
+#
+#     .venv\Scripts\pip.exe install -r requirements-ops.txt
+#
+# ops_data.py itself needs nothing beyond the standard library, so the parsing
+# layer stays importable anywhere -- including from a test that has no web deps.
+fastapi>=0.115.0
+uvicorn>=0.32.0
