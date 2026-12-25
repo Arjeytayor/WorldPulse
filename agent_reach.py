@@ -279,15 +279,15 @@ def fetch_reddit(query: str, subreddit: str = "", limit: int = 5) -> list[dict]:
             # discarded -- which is how the --max bug survived unnoticed.
             logger.info(f"rdt CLI unavailable ({exc}) — falling back")
 
-    # ---- Tier 2: Reddit JSON API (public, no auth) ------------------
+    # ---- Tier 2: Reddit OAuth API (unauthenticated .json returns 403) ----
     if not posts:
         try:
             posts = _reddit_json_search(query, subreddit, limit)
             if posts:
-                source = "reddit-json-api"
-                logger.info(f"Reddit JSON API returned {len(posts)} posts for '{query}'")
+                source = "reddit-oauth"
+                logger.info(f"Reddit OAuth API returned {len(posts)} posts for '{query}'")
         except Exception as exc:
-            logger.debug(f"Reddit JSON API failed: {exc}")
+            logger.debug(f"Reddit OAuth API failed: {exc}")
 
     # ---- Persist ----------------------------------------------------
     if posts:
@@ -299,15 +299,15 @@ def fetch_reddit(query: str, subreddit: str = "", limit: int = 5) -> list[dict]:
 
 
 def _reddit_json_search(query: str, subreddit: str, limit: int) -> list[dict]:
-    endpoint = f"r/{subreddit}/search" if subreddit else "search"
-    url = (
-        f"https://www.reddit.com/{endpoint}.json"
-        f"?q={requests.utils.quote(query)}"
-        f"&limit={limit}&sort=hot&t=week"
-    )
-    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-    r.raise_for_status()
-    data = r.json()
+    """Search Reddit via reddit_client OAuth; returns [] if unconfigured."""
+    import reddit_client
+
+    if not reddit_client.is_configured():
+        return []
+    path = f"/r/{subreddit}/search" if subreddit else "/search"
+    data = reddit_client.get(path, {"q": query, "limit": limit, "sort": "hot", "t": "week"})
+    if not data:
+        return []
     posts = []
     for child in data.get("data", {}).get("children", [])[:limit]:
         p = child.get("data", {})

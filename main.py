@@ -1,4 +1,4 @@
-"""Entry point — start the AfricanPulse scheduler."""
+"""Entry point — start the WorldPulse scheduler."""
 
 from scheduler import start
 

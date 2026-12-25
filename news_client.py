@@ -239,7 +239,7 @@ class SimpleResearchClient:
         self.perplexity_key = perplexity_key
         self._session = requests.Session()
         self._session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AfricanPulse/1.0"
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WorldPulse/1.0"
         })
 
     # ── Public ─────────────────────────────────────────────

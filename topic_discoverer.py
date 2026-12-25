@@ -33,6 +33,15 @@ REDDIT_SUBREDDITS: Final[list[str]] = [
     "investing",
 ]
 
+# Unauthenticated Atom feeds throttle to ~5 req/min (12s sleep each), so
+# without OAuth we scan only the 3 highest-signal finance/macro/crypto feeds
+# (~24s total instead of 2-6 minutes of sleeps and 429s).
+REDDIT_RSS_SUBREDDITS: Final[list[str]] = [
+    "finance",
+    "economy",
+    "cryptocurrency",
+]
+
 # Google News RSS endpoints (no auth)
 GOOGLE_NEWS_FEEDS: Final[list[str]] = [
     "https://news.google.com/rss?hl=en-GB&gl=GB&ceid=GB:en",  # Top stories
@@ -133,7 +142,7 @@ class TopicDiscoverer:
     def __init__(self, session: requests.Session | None = None):
         self.session = session or requests.Session()
         self.session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AfricanPulse/1.0"
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) WorldPulse/1.0"
         })
 
     # ── Public ──────────────────────────────────────────────
@@ -155,8 +164,10 @@ class TopicDiscoverer:
             except Exception:
                 logger.warning(f"Google News RSS failed: {url}")
 
-        # 2. Reddit hot posts
-        for sub in REDDIT_SUBREDDITS:
+        # 2. Reddit hot posts (full list with OAuth; compact high-signal list via Atom RSS)
+        import reddit_client
+        subreddits = REDDIT_SUBREDDITS if reddit_client.is_configured() else REDDIT_RSS_SUBREDDITS
+        for sub in subreddits:
             try:
                 raw_headlines.extend(self._fetch_reddit_hot(sub, limit=reddit_posts))
             except Exception:

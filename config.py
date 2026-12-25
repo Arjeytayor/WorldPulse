@@ -107,7 +107,7 @@ OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 
 # ─── Thresholds ───────────────────────────────────────────
-DUPLICATE_THRESHOLD = 0.92   # turbovec similarity score above which a topic is skipped
+# Semantic dedup thresholds live in vector_store.py (DEDUP_THRESHOLD / ENTITY_DEDUP_THRESHOLD).
 MIN_TOPIC_SCORE = 0.3        # minimum combined score to include a topic
 MAX_DAILY_PICKS = 2          # max articles+scripts to generate per day
 # Engagement score above which Agent-Reach fires. Calibrated 2026-08-15 against
