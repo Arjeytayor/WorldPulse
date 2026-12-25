@@ -180,6 +180,18 @@ def run_pipeline() -> int:
         picked_count = len(best_topics)
         logger.info(f"Selected {picked_count} topics for content generation")
 
+        # ── Step 3b: Fetch one live spot market snapshot for all picked topics ──
+        try:
+            from market_data import fetch_market_snapshot, format_market_snapshot
+            snapshot = fetch_market_snapshot()
+            n_quotes = len(snapshot.get("quotes") or {})
+            logger.info(f"Market snapshot fetched: {n_quotes} spot quote(s)")
+            for research in best_topics:
+                label = research.get("_headline") or research.get("_topic", "")
+                research["_market_snapshot"] = format_market_snapshot(label, snapshot)
+        except Exception:
+            logger.warning("Market snapshot step failed — continuing without spot quotes", exc_info=True)
+
         # ── Step 3: Deep dive (Stage 2) for picked topics only ──
         for research in best_topics:
             topic = research.get("_topic", "")

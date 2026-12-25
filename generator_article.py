@@ -120,6 +120,13 @@ AFRICAN CONTEXT (only if it genuinely adds to the story):
 {africa_text}
 """
 
+    market_snapshot = (research.get("_market_snapshot") or "").strip()
+    market_section = (
+        f"\nLIVE MARKET SNAPSHOT (verified spot prices — cite these exact figures if relevant; do not invent others):\n{market_snapshot}\n"
+        if market_snapshot
+        else ""
+    )
+
     return f"""\
 Today's topic: {topic}
 
@@ -134,7 +141,7 @@ TOP X / TWITTER SIGNALS:
 
 PREDICTION MARKET SIGNALS (Polymarket):
 {poly_text}
-{deep_dive_section}{africa_section}
+{market_section}{deep_dive_section}{africa_section}
 Today's date: {date.today().strftime('%B %d, %Y')}
 
 Write a Substack article for "WorldPulse" using the above research.

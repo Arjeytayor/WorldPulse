@@ -82,11 +82,18 @@ Regional context (only if relevant to the story):
     best_quote = raw_tweets[0] if raw_tweets else ""
     quote_section = f'\nBest raw community quote to consider using:\n"{best_quote}"\n' if best_quote else ""
 
+    market_snapshot = (research.get("_market_snapshot") or "").strip()
+    market_section = (
+        f"\nLive spot prices (cite exact figures if relevant):\n{market_snapshot}\n"
+        if market_snapshot
+        else ""
+    )
+
     return f"""\
 Topic: {topic}
 
 Research summary: {synthesis[:600]}
-{quote_section}{africa_section}
+{market_section}{quote_section}{africa_section}
 Write a YouTube Shorts script using the above.
 Ground it in at least one specific data point from the research.
 If a raw community quote is provided above and it's punchy or specific,
