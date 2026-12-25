@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import date, timedelta
 from functools import lru_cache
 
@@ -44,6 +45,39 @@ DEDUP_THRESHOLD = 0.70
 # After this many days a subject is fair game again. Gold genuinely does make
 # news twice in a month; it just should not make it two mornings running.
 DEDUP_WINDOW_DAYS = 7
+
+# Hybrid entity + embedding cooldown for heavily reworded repeats on the same
+# subject ("gold rallies as investors seek safety" vs "gold prices safe haven
+# flows" scores 0.45-0.56). Requiring BOTH a shared primary entity AND a
+# 3-day window prevents unrelated finance stories ("fed rate decision" vs
+# "ecb rate decision") from colliding while blocking back-to-back repeats.
+ENTITY_DEDUP_THRESHOLD = 0.45
+ENTITY_COOLDOWN_DAYS = 3
+
+_SUBJECT_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bitcoin", re.compile(r"\b(?:bitcoin|btc)\b", re.I)),
+    ("ethereum", re.compile(r"\b(?:ethereum|eth)\b", re.I)),
+    ("stablecoin", re.compile(r"\b(?:stablecoins?|usdt|usdc)\b", re.I)),
+    ("gold", re.compile(r"\b(?:gold|bullion)\b", re.I)),
+    ("oil", re.compile(r"\b(?:oil|opec|brent|wti|crude)\b", re.I)),
+    ("fed", re.compile(r"\b(?:fed|federal reserve|fomc|powell)\b", re.I)),
+    ("ecb", re.compile(r"\b(?:ecb|european central bank|lagarde)\b", re.I)),
+    ("boj", re.compile(r"\b(?:boj|bank of japan|yen)\b", re.I)),
+    ("boe", re.compile(r"\b(?:boe|bank of england)\b", re.I)),
+    ("naira", re.compile(r"\b(?:naira|cbn|nigeria)\b", re.I)),
+    ("china", re.compile(r"\b(?:china|pboc|yuan|renminbi)\b", re.I)),
+    ("iran", re.compile(r"\b(?:iran|tehran|hormuz)\b", re.I)),
+    ("ukraine_russia", re.compile(r"\b(?:ukraine|russia)\b", re.I)),
+    ("tariff", re.compile(r"\b(?:tariffs?|trade war)\b", re.I)),
+    ("treasury", re.compile(r"\b(?:treasury|treasuries|bond yields?)\b", re.I)),
+)
+
+
+def _extract_entities(text: str) -> set[str]:
+    """Return canonical primary subject entities mentioned in *text*."""
+    if not text:
+        return set()
+    return {name for name, pat in _SUBJECT_ENTITY_PATTERNS if pat.search(text)}
 
 
 @lru_cache(maxsize=1)
@@ -98,8 +132,8 @@ def _save_index(index: IdMapIndex, path: str) -> None:
 # dates, so it could not express "recent" at all.
 
 
-def _load_recent(window_days: int) -> list[str]:
-    """Topics covered inside the window."""
+def _load_recent_entries(window_days: int) -> list[tuple[str, date]]:
+    """Return (topic, date) pairs covered inside the window."""
     if not os.path.exists(RECENT_TOPICS_PATH):
         return []
     try:
@@ -110,14 +144,20 @@ def _load_recent(window_days: int) -> list[str]:
         return []
 
     cutoff = date.today() - timedelta(days=window_days)
-    topics = []
+    recent: list[tuple[str, date]] = []
     for entry in entries:
         try:
-            if date.fromisoformat(entry["date"]) > cutoff:
-                topics.append(entry["topic"])
+            covered_on = date.fromisoformat(entry["date"])
+            if covered_on > cutoff:
+                recent.append((entry["topic"], covered_on))
         except (KeyError, TypeError, ValueError):
             continue  # one malformed row must not sink the whole check
-    return topics
+    return recent
+
+
+def _load_recent(window_days: int) -> list[str]:
+    """Topics covered inside the window."""
+    return [topic for topic, _ in _load_recent_entries(window_days)]
 
 
 def remember_topic(topic: str) -> None:
@@ -158,6 +198,8 @@ def is_duplicate(
     text: str,
     threshold: float = DEDUP_THRESHOLD,
     window_days: int = DEDUP_WINDOW_DAYS,
+    entity_threshold: float = ENTITY_DEDUP_THRESHOLD,
+    entity_window_days: int = ENTITY_COOLDOWN_DAYS,
 ) -> bool:
     """True if ``text`` names a subject already covered inside the window.
 
@@ -168,14 +210,16 @@ def is_duplicate(
     if not text:
         return False
     try:
-        recent = _load_recent(window_days)
-        if not recent:
+        recent_entries = _load_recent_entries(window_days)
+        if not recent_entries:
             return False
 
+        recent_topics = [topic for topic, _ in recent_entries]
         # all-MiniLM-L6-v2 L2-normalises its output, so a dot product already
         # is cosine similarity -- no separate normalisation step needed.
-        vectors = embed([text] + recent)
-        best = float((vectors[1:] @ vectors[0]).max())
+        vectors = embed([text] + recent_topics)
+        sims = vectors[1:] @ vectors[0]
+        best = float(sims.max())
 
         if best >= threshold:
             logger.info(
@@ -183,6 +227,20 @@ def is_duplicate(
                 f"covered in the last {window_days} days"
             )
             return True
+
+        cand_entities = _extract_entities(text)
+        if cand_entities:
+            entity_cutoff = date.today() - timedelta(days=entity_window_days)
+            for (prev_topic, prev_date), sim in zip(recent_entries, sims):
+                if prev_date <= entity_cutoff or float(sim) < entity_threshold:
+                    continue
+                shared = cand_entities & _extract_entities(prev_topic)
+                if shared:
+                    logger.info(
+                        f"Skipping '{text}' — shared entity {sorted(shared)} with "
+                        f"'{prev_topic}' ({float(sim):.3f} within {entity_window_days}d cooldown)"
+                    )
+                    return True
         return False
     except Exception:
         # Fail open: a broken dedup check should cost a repeated topic, never
