@@ -72,6 +72,16 @@ GLOBAL_RSS_FEEDS: Final[dict[str, str]] = {
     "theafricareport": "https://www.theafricareport.com/feed/",
 }
 
+# Regional / sector Google News search endpoints used by _global_news() to
+# measure 24h / 72h / 7d publication velocity for engagement scoring.
+REGIONAL_NEWS_URLS: Final[dict[str, str]] = {
+    "us": "https://news.google.com/rss/search?q={query}+site:bloomberg.com+OR+site:reuters.com+OR+site:wsj.com&hl=en-US&gl=US&ceid=US:en",
+    "uk": "https://news.google.com/rss/search?q={query}+site:ft.com+OR+site:reuters.com+OR+site:bbc.com&hl=en-GB&gl=GB&ceid=GB:en",
+    "asia": "https://news.google.com/rss/search?q={query}+site:scmp.com+OR+site:nikkei.com+OR+site:reuters.com&hl=en-SG&gl=SG&ceid=SG:en",
+    "emerging": "https://news.google.com/rss/search?q={query}+emerging+markets&hl=en-GB&gl=GB&ceid=GB:en",
+    "crypto": "https://news.google.com/rss/search?q={query}+crypto+OR+bitcoin+OR+ethereum&hl=en-GB&gl=GB&ceid=GB:en",
+}
+
 # Words that carry no topical signal when matching a headline to a topic.
 _STOPWORDS: Final[frozenset[str]] = frozenset("""
 a an and are as at be by for from has have in is it its of on or that the to
@@ -382,7 +392,8 @@ class SimpleResearchClient:
                     })
                 if found:
                     regions_hit += 1
-            except Exception:
+            except (requests.RequestException, ElementTree.ParseError) as exc:
+                logger.warning(f"Regional Google News feed '{key}' failed for '{topic}': {exc}")
                 continue
 
         # 3. Deduplicate by title
@@ -498,7 +509,8 @@ class SimpleResearchClient:
 
     @staticmethod
     def _safe_key(topic: str) -> str:
-        return topic.lower().replace(" ", "_")[:60]
+        from config import safe_topic_slug
+        return safe_topic_slug(topic, fallback="topic", max_len=60)
 
 
 # ── Module-level helpers (mirrors research.py interface) ─

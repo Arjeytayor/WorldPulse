@@ -1,5 +1,6 @@
 """Telegram delivery — briefing card, article, script, file attachments."""
 
+import html
 import os
 import requests
 
@@ -114,20 +115,20 @@ def send_daily_output(
             original_article = f.read()
         send_message(
             f"📝 <b>ARTICLE — WorldPulse</b>\n"
-            f"{'━'*20}\n\n{original_article}\n{'━'*20}\n"
+            f"{'━'*20}\n\n{html.escape(original_article)}\n{'━'*20}\n"
         )
         send_file(article_orig_path, caption="Original article .md")
     else:
         send_message(
             f"📝 <b>ARTICLE — WorldPulse</b>\n"
-            f"{'━'*20}\n\n{article}\n{'━'*20}\n"
+            f"{'━'*20}\n\n{html.escape(article)}\n{'━'*20}\n"
         )
         send_file(article_path, caption="Article .md file")
 
     # If humanizer was applied, also send the polished version
     if article_humanized:
         send_message("✨ <b>HUMANIZED VERSION (optional)</b>\n" + "━"*20)
-        send_message(article_humanized)
+        send_message(html.escape(article_humanized))
         send_file(article_path, caption="Humanized article .md")
 
     # Same for script
@@ -137,19 +138,19 @@ def send_daily_output(
             original_script = f.read()
         send_message(
             f"🎬 <b>SHORTS SCRIPT — WorldPulse</b>\n"
-            f"{'━'*20}\n\n{original_script}\n{'━'*20}\n"
+            f"{'━'*20}\n\n{html.escape(original_script)}\n{'━'*20}\n"
             f"🎙️ [OVERLAY] = text in CapCut. [PAUSE] = breath."
         )
         send_file(script_orig_path, caption="Original script .md")
     else:
         send_message(
             f"🎬 <b>SHORTS SCRIPT — WorldPulse</b>\n"
-            f"{'━'*20}\n\n{script}\n{'━'*20}\n"
+            f"{'━'*20}\n\n{html.escape(script)}\n{'━'*20}\n"
             f"🎙️ [OVERLAY] = text in CapCut. [PAUSE] = breath."
         )
         send_file(script_path, caption="Script .md file")
 
     if script_humanized:
         send_message("✨ <b>HUMANIZED SCRIPT (optional)</b>\n" + "━"*20)
-        send_message(script_humanized)
+        send_message(html.escape(script_humanized))
         send_file(script_path, caption="Humanized script .md")

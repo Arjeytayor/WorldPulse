@@ -1,6 +1,7 @@
 """Pipeline scheduler — APScheduler with corrected deep-dive timing."""
 
 from datetime import date
+import html
 
 from logger import logger
 
@@ -191,8 +192,8 @@ def run_pipeline() -> int:
             display_topic = research.get("_headline", topic)
             logger.info(f"Generating article + script for '{display_topic}'...")
 
-            article_orig = generate_article(research)
-            script_orig = generate_script(research)
+            article_orig = generate_article(research, save=False)
+            script_orig = generate_script(research, save=False)
 
             # Skip if either generation produced empty content
             if not article_orig or not article_orig.strip():
@@ -213,9 +214,9 @@ def run_pipeline() -> int:
             article = article_humanized if article_humanized else article_orig
             script = script_humanized if script_humanized else script_orig
 
-            # Build paths (topic_slug based on the search key for uniqueness)
+            # Build paths (sanitized slug for Windows + Linux safety)
             import os
-            topic_slug = topic.lower().replace(" ", "_")
+            topic_slug = config.safe_topic_slug(topic, fallback="topic")
             today = date.today().isoformat()
             articles_dir = os.path.join(config.OUTPUT_DIR, "articles")
             scripts_dir = os.path.join(config.OUTPUT_DIR, "scripts")
@@ -245,6 +246,7 @@ def run_pipeline() -> int:
             runtime_estimate = max(1, len(script.split()) // 3) if script else 0
             humanize_status = "Applied" if config.HUMANIZE_DEFAULT else "Skipped (original only)"
 
+            safe_display = html.escape(display_topic)
             briefing = f"""📡 <b>WorldPulse Daily Brief — {date.today().strftime('%B %d, %Y')}</b>
 
 {pool_line + chr(10) + chr(10) if pool_line else ""}Topics researched today: {total_topics}
@@ -253,14 +255,14 @@ Topics selected for content: {picked_count}
 
 ━━━━━━━━━━━━━━
 📝 TODAY'S ARTICLE
-Topic: {display_topic}
+Topic: {safe_display}
 Trending score: {score:.2f}
 Word count: {word_count}
 Deep dive fired: {'Yes' if research.get('_deep_dive_fired') else 'No'}
 Humanizer: {humanize_status}
 
 🎬 TODAY'S SHORTS SCRIPT
-Topic: {display_topic}
+Topic: {safe_display}
 Estimated runtime: ~{runtime_estimate}s
 
 Content ready below 👇"""

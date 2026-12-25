@@ -149,7 +149,7 @@ Output the article only. No preamble, no meta-commentary.
 """
 
 
-def generate_article(research: dict) -> str:
+def generate_article(research: dict, *, save: bool = True) -> str:
     try:
         prompt = build_article_prompt(research)
 
@@ -159,13 +159,14 @@ def generate_article(research: dict) -> str:
 
         article_text = generate_text(full_prompt, task="article")
 
-        # Save locally
-        os.makedirs(ARTICLE_OUTPUT_DIR, exist_ok=True)
-        topic_slug = research.get("_topic", "article").lower().replace(" ", "_")
-        filename = f"{date.today().isoformat()}_{topic_slug}.md"
-        filepath = os.path.join(ARTICLE_OUTPUT_DIR, filename)
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(article_text)
+        # Save locally when called standalone (scheduler.py saves both final and _original)
+        if save:
+            os.makedirs(ARTICLE_OUTPUT_DIR, exist_ok=True)
+            topic_slug = config.safe_topic_slug(research.get("_topic", ""), fallback="article")
+            filename = f"{date.today().isoformat()}_{topic_slug}.md"
+            filepath = os.path.join(ARTICLE_OUTPUT_DIR, filename)
+            with open(filepath, "w", encoding="utf-8") as f:
+                f.write(article_text)
 
         # Record the topic, not the article: the next run's dedup check queries
         # by topic, and storing the article instead is what made the check a

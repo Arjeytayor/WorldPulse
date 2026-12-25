@@ -45,3 +45,25 @@ class TestSendMessage:
 
         monkeypatch.setattr(telegram_bot.requests, "post", boom)
         assert send_message("hello") is False
+
+
+class TestSendDailyOutputEscaping:
+    def test_escapes_html_chars_in_article_and_script(self, monkeypatch):
+        import telegram_bot
+
+        sent = []
+        monkeypatch.setattr(telegram_bot, "send_message", lambda text, parse_mode="HTML": sent.append(text) or True)
+        monkeypatch.setattr(telegram_bot, "send_file", lambda *a, **k: True)
+
+        telegram_bot.send_daily_output(
+            briefing="<b>Brief</b>",
+            article="S&P 500 dips < 3% while yields > 4%",
+            script="Hook: S&P < 5000 [PAUSE]",
+            article_path="",
+            script_path="",
+        )
+
+        article_msg = next(m for m in sent if "ARTICLE — WorldPulse" in m)
+        script_msg = next(m for m in sent if "SHORTS SCRIPT — WorldPulse" in m)
+        assert "S&amp;P 500 dips &lt; 3% while yields &gt; 4%" in article_msg
+        assert "S&amp;P &lt; 5000" in script_msg

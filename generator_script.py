@@ -97,7 +97,7 @@ Output only the script in the format specified. No meta-commentary.
 """
 
 
-def generate_script(research: dict) -> str:
+def generate_script(research: dict, *, save: bool = True) -> str:
     try:
         prompt = build_script_prompt(research)
 
@@ -107,12 +107,13 @@ def generate_script(research: dict) -> str:
 
         script_text = generate_text(full_prompt, task="script")
 
-        os.makedirs(SCRIPT_OUTPUT_DIR, exist_ok=True)
-        topic_slug = research.get("_topic", "script").lower().replace(" ", "_")
-        filename = f"{date.today().isoformat()}_{topic_slug}_script.md"
-        filepath = os.path.join(SCRIPT_OUTPUT_DIR, filename)
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write(script_text)
+        if save:
+            os.makedirs(SCRIPT_OUTPUT_DIR, exist_ok=True)
+            topic_slug = config.safe_topic_slug(research.get("_topic", ""), fallback="script")
+            filename = f"{date.today().isoformat()}_{topic_slug}_script.md"
+            filepath = os.path.join(SCRIPT_OUTPUT_DIR, filename)
+            with open(filepath, "w", encoding="utf-8") as f:
+                f.write(script_text)
 
         return script_text
     except Exception:

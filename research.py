@@ -26,8 +26,9 @@ from config import L30_CACHE_DIR
 # ── Cache helpers ─────────────────────────────────────────
 
 def _cache_path(topic: str, day: str | None = None) -> str:
+    from config import safe_topic_slug
     day = day or date.today().isoformat()
-    key = topic.lower().replace(" ", "_")[:60]
+    key = safe_topic_slug(topic, fallback="topic", max_len=60)
     return os.path.join(L30_CACHE_DIR, f"{key}_{day}.json")
 
 

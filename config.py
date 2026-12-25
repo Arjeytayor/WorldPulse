@@ -1,6 +1,7 @@
 """Configuration — API keys, paths, topics, thresholds."""
 
 import os
+import re
 from dotenv import load_dotenv
 
 # Load .env file from project root
@@ -140,3 +141,10 @@ RETRY_BASE_DELAY = 1.0  # seconds
 # Model selection lives in nim_client.MODEL_POOL, routed per task.
 ARTICLE_MAX_TOKENS = 1500
 SCRIPT_MAX_TOKENS = 600
+
+
+def safe_topic_slug(topic: str, fallback: str = "topic", max_len: int = 80) -> str:
+    """Return a filesystem-safe lowercase slug for Windows and Linux paths."""
+    slug = re.sub(r"[^a-z0-9]+", "_", (topic or "").lower()).strip("_")
+    slug = slug[:max_len].rstrip("_")
+    return slug or fallback
