@@ -107,6 +107,34 @@ def _attach_source_excerpts(research: dict, limit: int = 3) -> None:
         research.setdefault("_source_count", 0)
 
 
+def _select_grounded_topics(candidates: list[dict], max_picks: int = 2) -> list[dict]:
+    """Attach source excerpts across ranked *candidates*, preferring grounded topics.
+
+    Stops fetching as soon as *max_picks* grounded topics are found so healthy
+    runs pay zero extra fetches. Falls back to the highest-scored ungrounded
+    candidates only when fewer than *max_picks* topics have real publisher text.
+    """
+    grounded: list[dict] = []
+    ungrounded: list[dict] = []
+
+    for research in candidates:
+        _attach_source_excerpts(research)
+        if research.get("_source_count", 0) > 0:
+            grounded.append(research)
+            if len(grounded) >= max_picks:
+                break
+        else:
+            ungrounded.append(research)
+
+    selected = (grounded + ungrounded)[:max_picks]
+    logger.info(
+        f"Ground-first selection: {len(grounded)} grounded, "
+        f"{max(0, len(selected) - len(grounded))} headline-only fallback "
+        f"(checked {len(grounded) + len(ungrounded)}/{len(candidates)} candidate(s))"
+    )
+    return selected
+
+
 def run_pipeline() -> int:
     """Full daily pipeline — fetch, score, deep-dive, generate, deliver.
 
@@ -139,19 +167,18 @@ def run_pipeline() -> int:
         all_research = fetch_all_briefs()
         total_topics = len(all_research)
 
-        # ── Step 2: Deduplicate + score + pick top topics ──
+        # ── Step 2: Deduplicate + score + ground-first pick ──
         logger.info("Scoring and picking best topics...")
-        best_topics = pick_best_topics(all_research, max_picks=2)
-        if not best_topics:
+        candidate_pool_size = max(config.MAX_DAILY_PICKS * 2 + 1, 5)
+        candidates = pick_best_topics(all_research, max_picks=candidate_pool_size)
+        if not candidates:
             logger.warning("No topics passed deduplication — skipping today")
             return 0
 
+        # ── Step 3a: Ground candidates and prefer topics backed by real articles ──
+        best_topics = _select_grounded_topics(candidates, max_picks=config.MAX_DAILY_PICKS)
         picked_count = len(best_topics)
         logger.info(f"Selected {picked_count} topics for content generation")
-
-        # ── Step 3a: Ground picked topics in real source text ──
-        for research in best_topics:
-            _attach_source_excerpts(research)
 
         # ── Step 3: Deep dive (Stage 2) for picked topics only ──
         for research in best_topics:
@@ -247,6 +274,8 @@ def run_pipeline() -> int:
             humanize_status = "Applied" if config.HUMANIZE_DEFAULT else "Skipped (original only)"
 
             safe_display = html.escape(display_topic)
+            source_count = research.get("_source_count", 0)
+            grounding_label = str(source_count) if source_count > 0 else "0 (headline-only)"
             briefing = f"""📡 <b>WorldPulse Daily Brief — {date.today().strftime('%B %d, %Y')}</b>
 
 {pool_line + chr(10) + chr(10) if pool_line else ""}Topics researched today: {total_topics}
@@ -258,6 +287,7 @@ Topics selected for content: {picked_count}
 Topic: {safe_display}
 Trending score: {score:.2f}
 Word count: {word_count}
+Sources grounded: {grounding_label}
 Deep dive fired: {'Yes' if research.get('_deep_dive_fired') else 'No'}
 Humanizer: {humanize_status}
 
